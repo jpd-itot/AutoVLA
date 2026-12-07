@@ -1,9 +1,14 @@
 import os
 import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(PROJECT_ROOT / "navsim"))
+
 import yaml
 import torch
 import argparse
-import functools
 from peft import get_peft_model, LoraConfig, TaskType
 
 from pytorch_lightning.loggers import CSVLogger, TensorBoardLogger
@@ -11,24 +16,17 @@ from pytorch_lightning.callbacks import ModelCheckpoint
 from pytorch_lightning.callbacks import LearningRateMonitor
 from pytorch_lightning import seed_everything
 from pytorch_lightning import Trainer
-from pytorch_lightning.strategies import FSDPStrategy
-
-from torch.distributed.fsdp import MixedPrecision
-from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
-from torch.distributed.fsdp import BackwardPrefetch
 from torch.utils.data import DataLoader, DistributedSampler
 import torch.distributed as dist
 
 from models.autovla import GRPOAutoVLA
 from dataset_utils.rft_dataset import RFTDataset
-from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLDecoderLayer
 import datetime
 import warnings
 
 warnings.filterwarnings("ignore", message=".*weights_only=False.*")
-
-
 torch.set_float32_matmul_precision('high')
+
 
 def load_config(file_path):
     with open(file_path, 'r') as file:
@@ -37,15 +35,6 @@ def load_config(file_path):
 
 
 class GroupSampler(DistributedSampler):
-    """
-    A sampler for distributed training that returns the same indices on every device.
-
-    This sampler differs from the default DistributedSampler in that every process
-    gets the complete set of indices (optionally shuffled deterministically) rather than a subset of them. 
-
-    If the distributed process group is not initialized, the sampler falls back to a
-    single-process mode (num_replicas=1, rank=0) to avoid errors.
-    """
     def __init__(self, dataset, num_replicas=None, rank=None, shuffle=True, seed=0, drop_last=False):
         if not dist.is_initialized():
             num_replicas = 1
@@ -72,7 +61,6 @@ class GroupSampler(DistributedSampler):
 
 
 if __name__ == "__main__":
-    # Arguments
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--config", type=str, required=True)
@@ -81,10 +69,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     seed_everything(args.seed)
 
-    # Load configuration
     config = load_config(f"./config/{args.config}.yaml")
 
-    # Dataset and dataloader
     train_dataset = RFTDataset(config['data']['train'], config['model'])
     val_dataset = RFTDataset(config['data']['val'], config['model'])
 
@@ -102,24 +88,18 @@ if __name__ == "__main__":
         num_workers=config['inference']['num_workers'],
         shuffle=False,
         collate_fn=val_dataset.collate_fn,
-    )    
+    )
 
-    # Model
     model = GRPOAutoVLA(config)
-    # model.load_state_dict(
-    #     torch.load(config['sft_model_path'])['state_dict'], 
-    #     strict=False
-    # )
 
-    # TODO: remove this hard coding
-    print(f"Loading and remapping checkpoint from: {config['model']['sft_model_path']}")
+    print(f"Loading checkpoint from: {config['model']['sft_model_path']}")
     full_checkpoint = torch.load(config['model']['sft_model_path'], map_location="cpu")
     sd = full_checkpoint['state_dict']
-    
-    # Load the state dict
     msg = model.load_state_dict(sd, strict=False)
+    print("Load state_dict message:", msg)
 
-    # Create a LoRA configuration. Adjust the parameters (r, lora_alpha, lora_dropout) as needed.
+    model.autovla.vlm.model.gradient_checkpointing_enable()
+
     if config['model']['lora'].get("use", False):
         print("Using LoRA mode for GRPO training.")
         lora_conf = config['model']['lora']
@@ -132,43 +112,21 @@ if __name__ == "__main__":
             bias=lora_conf.get("bias", "none")
         )
         model.autovla.vlm = get_peft_model(model.autovla.vlm, lora_config)
+        model.autovla.vlm.enable_input_require_grads()
         print("LoRA-enabled model trainable parameters:",
               sum(p.numel() for p in model.autovla.vlm.parameters() if p.requires_grad))
     model = model.to(torch.bfloat16)
 
-    # Training
-    wrap_policy = functools.partial(
-        transformer_auto_wrap_policy,
-        transformer_layer_cls={
-            Qwen2_5_VLDecoderLayer
-        },
-    )
-
     current_date = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     save_dir = f"runs/grpo/{current_date}"
-    
+
     trainer = Trainer(
         num_nodes=1,
         max_epochs=config['training']['epochs'],
         accelerator="gpu",
-        devices=config['training']['devices'], 
+        devices=config['training']['devices'],
+        precision="bf16-mixed",
         num_sanity_val_steps=0,
-        strategy=FSDPStrategy(
-            auto_wrap_policy=wrap_policy,
-            cpu_offload=False,
-            # Mixed precision training
-            mixed_precision=MixedPrecision(
-                param_dtype=torch.bfloat16,
-                reduce_dtype=torch.bfloat16,
-                buffer_dtype=torch.bfloat16
-            ),
-            # sharding strategy
-            sharding_strategy='FULL_SHARD',
-            # prefetching backward computation
-            backward_prefetch = BackwardPrefetch.BACKWARD_PRE,
-            # save state dict type
-            state_dict_type='full', # can be full or sharded
-        ),
         callbacks=[
             ModelCheckpoint(
                 monitor="avg_train_reward",
@@ -191,4 +149,5 @@ if __name__ == "__main__":
         limit_val_batches=0
     )
 
+    torch.cuda.empty_cache()
     trainer.fit(model, train_dataloaders=train_data)

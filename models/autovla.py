@@ -78,14 +78,23 @@ class GRPOAutoVLA(pl.LightningModule):
                 batch, model=self.autovla, device=next(self.parameters()).device)
         
             # Compute the reward for the generated sample.
+            sample['gt_trajectory'] = batch.get('target_trajectory', {}).get('trajectory', None)
             reward = self.reward_function(sample)
             reward_scale = self.cfg['rl']['reward'].get("scale", 1.0)
             reward = reward * reward_scale
             
-            # Normalize the rewards to compute the advantage.
+            # Normalize the rewards to compute the advantage (supports 1-GPU).
             groupped_rewards = self.all_gather(reward)
             print(groupped_rewards)
-            advantage = (reward - groupped_rewards.mean()) / (groupped_rewards.std() + 1e-4)
+            if groupped_rewards.numel() <= 1:
+                baseline = (
+                    self.training_reward_buffer[:max(1, self.window_count.item())].mean()
+                    if self.window_count.item() > 0
+                    else 0.5 * reward_scale
+                )
+                advantage = (reward - baseline) / (reward_scale * 0.2 + 1e-4)
+            else:
+                advantage = (reward - groupped_rewards.mean()) / (groupped_rewards.std() + 1e-4)
 
         # Compute the per-token log probabilities.
         per_token_logps = self.get_per_token_logps(
@@ -162,8 +171,12 @@ class GRPOAutoVLA(pl.LightningModule):
     def reward_function(self, sample):
         device = next(self.parameters()).device
 
-        # Add pdm score for nuplan scenario
-        reward = self.train_critic.rl_pdm_score(sample['trajectory'], sample['token'])
+        # Add pdm score for nuplan scenario (or Waymo GT fallback)
+        reward = self.train_critic.rl_pdm_score(
+            sample['trajectory'],
+            sample['token'],
+            gt_trajectory=sample.get('gt_trajectory')
+        )
         reward = torch.tensor(reward).to(device)
 
         # Add chain-of-thought penalty (if "need cot" is found in the generated text).
@@ -314,6 +327,7 @@ class GRPOAutoVLA(pl.LightningModule):
             if k.startswith("reference_model."):
                 sd.pop(k)
 
+
 class SFTAutoVLA(pl.LightningModule):
     def __init__(self, config: dict):
         super().__init__()
@@ -447,17 +461,6 @@ class SFTAutoVLA(pl.LightningModule):
             
         gt_action_tokens = gt_tokens[gt_action_idx]
         pred_action_tokens = pred_tokens[pred_action_idx]
-
-        # Decode predicted trajectory
-        # pred_trajectory = self.autovla.action_tokenizer.decode_token_ids_to_trajectory(pred_action_tokens.cpu())
-        # action_acc = (pred_action_tokens == gt_action_tokens).float().mean()
-        # traj_mse = torch.norm(pred_trajectory[0, 1:, :2] - gt_trajectory[0].cpu(), dim=-1).mean()
-        # traj_mse = traj_mse.to(logits.device)
-
-        # return {
-        #     'action_acc': action_acc,
-        #     'traj_mse': traj_mse
-        # }
     
     @staticmethod
     def find_assistant_start_idx(labels):
@@ -512,12 +515,6 @@ class AutoVLA(torch.nn.Module):
 
         outputs_trimmed = outputs_trimmed[0][:-1].cpu() # remove end token
         cot_results = self.processor.decode(outputs_trimmed)
-        # if 'Chain-of-Thought is not needed' not in self.processor.decode(outputs_trimmed):
-        #     print(self.processor.decode(outputs_trimmed))
-        #     print("has cot")
-        # else:
-        #     print(self.processor.decode(outputs_trimmed))
-        #     print("no cot")
         actions_tokens = outputs_trimmed[outputs_trimmed >= self.action_start_id]
 
         trajectory = self.action_tokenizer.decode_token_ids_to_trajectory(actions_tokens)[0, 1:]
@@ -538,15 +535,23 @@ class AutoVLA(torch.nn.Module):
         
         # When sensor_data_path is set, image paths are relative and need the prefix.
         # When it is null/empty (e.g. nuScenes stores full paths), use them as-is.
+        sensor_path = input_features.get('sensor_data_path')
+        if isinstance(sensor_path, (list, tuple)):
+            sensor_path = sensor_path[0] if len(sensor_path) > 0 else None
+
         for camera_type in camera_types:
-            camera_images[camera_type] = []
-            for i in range(4):
-                img = images[camera_type][i]
-                if input_features['sensor_data_path']:
-                    camera_images[camera_type].append(
-                        os.path.join(input_features['sensor_data_path'], img))
-                else:
-                    camera_images[camera_type].append(img)
+            cam_list = list(images.get(camera_type, []))
+            if len(cam_list) == 1 and isinstance(cam_list[0], (list, tuple)):
+                cam_list = list(cam_list[0])
+            cam_list = [x[0] if isinstance(x, (list, tuple)) else x for x in cam_list]
+            if len(cam_list) == 0:
+                raise ValueError(f"Empty camera frames for {camera_type}. images={images}")
+            while len(cam_list) < 4:
+                cam_list.append(cam_list[-1])
+            camera_images[camera_type] = [
+                os.path.join(sensor_path, img) if sensor_path else img
+                for img in cam_list[:4]
+            ]
 
         # Assign to individual variables for message formatting
         front_camera_1, front_camera_2, front_camera_3, front_camera_4 = camera_images['front_camera']
@@ -556,19 +561,23 @@ class AutoVLA(torch.nn.Module):
 
         # vehicle state
         velocity = input_features["vehicle_velocity"]
-
-        if isinstance(velocity, list) or isinstance(velocity, np.ndarray):
-            velocity_x = velocity[0]
-            velocity_y = velocity[1]
-            velocity = np.sqrt(velocity_x**2 + velocity_y**2)
+        if isinstance(velocity, torch.Tensor):
+            velocity = velocity.squeeze().cpu().numpy()
+        if isinstance(velocity, (list, tuple, np.ndarray)):
+            arr = np.asarray(velocity).reshape(-1)
+            velocity = float(np.sqrt(arr[0]**2 + arr[1]**2)) if arr.size >= 2 else float(arr[0])
     
         acceleration = input_features["vehicle_acceleration"]
-        if isinstance(acceleration, list) or isinstance(acceleration, np.ndarray):
-            acceleration_x = acceleration[0]
-            acceleration_y = acceleration[1]
-            acceleration = np.sqrt(acceleration_x**2 + acceleration_y**2)
+        if isinstance(acceleration, torch.Tensor):
+            acceleration = acceleration.squeeze().cpu().numpy()
+        if isinstance(acceleration, (list, tuple, np.ndarray)):
+            arr = np.asarray(acceleration).reshape(-1)
+            acceleration = float(np.sqrt(arr[0]**2 + arr[1]**2)) if arr.size >= 2 else float(arr[0])
 
-        instruction = input_features["driving_command"].lower()
+        instruction = input_features["driving_command"]
+        if isinstance(instruction, (list, tuple)):
+            instruction = instruction[0]
+        instruction = instruction.lower()
     
         user_content = [
             {

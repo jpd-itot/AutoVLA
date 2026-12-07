@@ -102,7 +102,7 @@ class SFTDataset(Dataset):
         for camera_type in camera_types:
             camera_images[camera_type] = []
             for i in range(4):
-                img = images[camera_type][i]
+                img = images[camera_type][min(i, len(images[camera_type]) - 1)]
                 if input_features['sensor_data_path']:
                     camera_images[camera_type].append(
                         os.path.join(input_features['sensor_data_path'], img))

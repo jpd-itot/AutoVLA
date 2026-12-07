@@ -18,8 +18,8 @@ model:
     ignore_index: -100
     assistant_id: [151644, 77091]
   video:
-    min_pixels: 109760
-    max_pixels: 109760
+    min_pixels: 80000
+    max_pixels: 80000
 
 # training
 training:
@@ -37,17 +37,15 @@ training:
 data:
   train:
       json_dataset_path: 
-        - ./dataset/nuplan/trainval
-        - ./dataset/nuscenes/nuscenes_train
+        - ./dataset/waymo
       sensor_data_path: 
-        - ./dataset/nuplan/sensor_blobs/trainval
         - null
 
   val:
       scene_filter: ./navsim/navsim/planning/script/config/common/train_test_split/scene_filter/navtest.yaml
       metric_cache_path: ./dataset/nuplan/navtest_metric_cache
-      json_dataset_path: ./dataset/nuplan/navtest
-      sensor_data_path: ./dataset/nuplan/sensor_blobs/test
+      json_dataset_path: ./dataset/waymo
+      sensor_data_path: null
 
 
 inference:

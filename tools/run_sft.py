@@ -28,6 +28,7 @@ from dataset_utils.sft_dataset import SFTDataset, DataCollator
 from models.autovla import SFTAutoVLA
 from transformers import AutoProcessor
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLDecoderLayer
+from peft import LoraConfig, TaskType, get_peft_model
 import datetime
 
 torch.set_float32_matmul_precision('high')
@@ -72,6 +73,18 @@ if __name__ == "__main__":
     model = SFTAutoVLA(config)
     model.autovla.vlm.model.gradient_checkpointing_enable() # enable gradient checkpointing to save memory
 
+    # Apply LoRA to save GPU memory
+    lora_config = LoraConfig(
+        task_type=TaskType.CAUSAL_LM,
+        target_modules=["q_proj", "v_proj", "k_proj", "o_proj"],
+        r=8,
+        lora_alpha=8,
+        lora_dropout=0.1,
+        bias="none"
+    )
+    model.autovla.vlm = get_peft_model(model.autovla.vlm, lora_config)
+    model.autovla.vlm.enable_input_require_grads()
+
     # checkpoint_path = Path(".ckpt")
     # state_dict = torch.load(checkpoint_path)['state_dict']
     # model.load_state_dict(state_dict)
@@ -100,13 +113,6 @@ if __name__ == "__main__":
     )    
 
     # Training
-    wrap_policy = functools.partial(
-        transformer_auto_wrap_policy,
-        transformer_layer_cls={
-            Qwen2_5_VLDecoderLayer
-        },
-    )
-
     current_date = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     save_dir = f"runs/sft/{current_date}"
     
@@ -114,25 +120,9 @@ if __name__ == "__main__":
         num_nodes=1,
         max_epochs=config['training']['epochs'],
         accelerator="gpu",
-        devices='auto',
+        devices=1,
+        precision="bf16-mixed",
         accumulate_grad_batches=config['training']['accumulate_grad_batches'],
-        strategy=FSDPStrategy(
-            auto_wrap_policy=wrap_policy,
-            cpu_offload=False,
-            # Mixed precision training
-            mixed_precision=MixedPrecision(
-                param_dtype=torch.bfloat16,
-                reduce_dtype=torch.bfloat16,
-                buffer_dtype=torch.bfloat16
-            ),
-            # sharding strategy
-            sharding_strategy='FULL_SHARD',
-            # prefetching backward computation
-            backward_prefetch = BackwardPrefetch.BACKWARD_PRE,
-            # save state dict type
-            state_dict_type="full", # can be full or sharded
-            limit_all_gathers=True, # limit all_gathers to save memory
-        ),
         callbacks=[
             ModelCheckpoint(
                 monitor="val_loss",
